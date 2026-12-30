@@ -11,17 +11,25 @@ namespace CyLR.archive
         {
             this.destination = destination;
         }
-        public void CollectFilesToArchive(IEnumerable<File> files)
+
+        /// <param name="onReadError">Handles unreadable source files. If null, they throw.</param>
+        public void CollectFilesToArchive(IEnumerable<File> files, Action<SourceReadException> onReadError = null)
         {
             foreach (var file in files)
             {
-                WriteFileToArchive(file);
+                try
+                {
+                    WriteFileToArchive(file);
+                }
+                catch (SourceReadException e) when (onReadError != null)
+                {
+                    onReadError(e);
+                }
             }
         }
 
         private void WriteFileToArchive(File file)
         {
-            Console.WriteLine($"Collecting File: {file.Name}");
             using (file.Stream)
             {
                 WriteStreamToArchive(file.Name.Replace(":", ""), file.Stream, file.Timestamp);
@@ -42,5 +50,12 @@ namespace CyLR.archive
         }
 
         #endregion IDisposable Support
+    }
+
+    public class SourceReadException : Exception
+    {
+        public SourceReadException(string message, Exception innerException) : base(message, innerException)
+        {
+        }
     }
 }

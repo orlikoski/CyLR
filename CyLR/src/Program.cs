@@ -2,12 +2,11 @@
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
-using System.Linq;
-using System.Threading.Tasks;
+using System.Text;
 using CyLR.archive;
 using CyLR.read;
 using CyLR.src.read;
-using Renci.SshNet;
+using CyLR.upload;
 using ArchiveFile = CyLR.archive.File;
 using File = System.IO.File;
 
@@ -30,13 +29,18 @@ namespace CyLR
             catch (Exception e)
             {
                 Console.Error.WriteLine($"Unknown error while parsing arguments: {e.Message}");
-                return 0;
+                return 1;
             }
 
             if (arguments.HelpRequested)
             {
                 Console.WriteLine(arguments.GetHelp(arguments.HelpTopic));
                 return 0;
+            }
+
+            if (arguments.BundlePath != null)
+            {
+                return CreateBundle(arguments);
             }
 
             // Configure logging
@@ -55,7 +59,59 @@ namespace CyLR
                 logger.LoggingOptions["output_console_enabled"] = "false";
                 logger.LoggingOptions["output_buffer_enabled"] = "false";
             }
-            logger.Setup();
+            try
+            {
+                logger.Setup();
+            }
+            catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
+            {
+                // MDM tools often start us in a read-only folder
+                try
+                {
+                    logger.LoggingOptions["output_file_path"] = Path.Combine(FallbackFolder.Value, Path.GetFileName(arguments.LogFilePath));
+                    logger.Setup();
+                    logger.warn($"{e.Message} Logging to {logger.LoggingOptions["output_file_path"]} instead.");
+                }
+                catch (Exception fallbackError) when (fallbackError is IOException || fallbackError is UnauthorizedAccessException)
+                {
+                    logger.LoggingOptions["output_file_enabled"] = "false";
+                    logger.Setup();
+                    logger.warn($"Unable to open log file, continuing without it: {e.Message}");
+                }
+            }
+
+            try
+            {
+                return Run(arguments, logger);
+            }
+            finally
+            {
+                logger.TearDown();
+            }
+        }
+
+        /// <summary>Private folder, used when the current one is not writable.</summary>
+        private static readonly Lazy<string> FallbackFolder =
+            new Lazy<string>(() => Directory.CreateTempSubdirectory("cilr-").FullName);
+
+        private static int CreateBundle(Arguments arguments)
+        {
+            try
+            {
+                BundledConfig.Write(Environment.ProcessPath, arguments.BundlePath,
+                    File.ReadAllText(arguments.CollectionFilePath), arguments.CollectDefaults);
+                Console.WriteLine($"Created {arguments.BundlePath}");
+                return 0;
+            }
+            catch (Exception e)
+            {
+                Console.Error.WriteLine($"Unable to create the bundle: {e.Message}");
+                return 1;
+            }
+        }
+
+        private static int Run(Arguments arguments, Logger logger)
+        {
             
             // Enumerate arguments
             logger.debug(String.Format("Argument {0} is set to {1}", "OutputPath", arguments.OutputPath));
@@ -75,7 +131,11 @@ namespace CyLR
             logger.debug(String.Format("Argument {0} is set to {1}", "Usnjrnl", arguments.Usnjrnl));
             logger.debug(String.Format("Argument {0} is set to {1}", "ForceNative", arguments.ForceNative));
             logger.debug(String.Format("Argument {0} is set to {1}", "DryRun", arguments.DryRun));
-            logger.debug(String.Format("Argument {0} is set to {1}", "CollectionFiles", arguments.CollectionFiles));
+            logger.debug(String.Format("Argument {0} is set to {1}", "CollectionFiles", String.Join(", ", arguments.CollectionFiles ?? new List<string>())));
+
+            logger.debug($"Archive format is {arguments.Format}, legacy zip encryption {arguments.LegacyZip}");
+            logger.debug($"SSH key is {arguments.SshKeyPath}, certificate {arguments.SshCertificatePath}, legacy algorithms {arguments.LegacySsh}");
+            logger.debug($"S3 bucket is {arguments.S3Bucket}, prefix {arguments.S3Prefix}, region {arguments.S3Region}, endpoint {arguments.S3Endpoint}");
 
             var additionalPaths = new List<string>();
             if (Platform.IsInputRedirected)
@@ -93,16 +153,17 @@ namespace CyLR
             try
             {
                 logger.info("Gathering paths to collect");
-                paths = CollectionPaths.GetPaths(arguments, additionalPaths, arguments.Usnjrnl, logger);
+                paths = CollectionPaths.GetPaths(arguments, additionalPaths, arguments.Usnjrnl, logger,
+                    BundledConfig.Read(Environment.ProcessPath));
                 logger.info(String.Format("{0} paths identified for collection", paths.Count));
             }
             catch (Exception e)
             {
                 logger.error($"Error occurred while collecting files:\n{e}");
-                logger.TearDown();
                 return 1;
             }
 
+            var success = true;
             var stopwatch = new Stopwatch();
             stopwatch.Start();
 
@@ -114,184 +175,139 @@ namespace CyLR
                 if (!arguments.DryRun)
                 {
                     logger.debug("Initializing archive file");
-                    archiveStream = OpenFileStream(outputPath);
+                    try
+                    {
+                        archiveStream = OpenFileStream(outputPath);
+                    }
+                    catch (Exception e) when (arguments.OutputPath == "." && (e is IOException || e is UnauthorizedAccessException))
+                    {
+                        outputPath = Path.Combine(FallbackFolder.Value, arguments.OutputFileName);
+                        logger.warn($"{e.Message} Writing the archive to {outputPath} instead.");
+                        archiveStream = OpenFileStream(outputPath);
+                    }
                 }
                 using (archiveStream)
                 {
                     logger.info("Adding files to archive");
-                    CreateArchive(arguments, archiveStream, paths, logger);
+                    if (!arguments.DryRun)
+                    {
+                        // Never collect the archive into itself.
+                        var fullOutputPath = Path.GetFullPath(outputPath);
+                        paths.RemoveAll(path => Platform.PathComparer.Equals(path, fullOutputPath));
+                    }
+                    success = CreateArchive(arguments, archiveStream, paths, logger);
                 }
 
                 stopwatch.Stop();
-                logger.info(String.Format("Collection complete. {0} elapsed", new TimeSpan(stopwatch.ElapsedTicks).ToString("g")));
+                logger.info(String.Format("Collection complete. {0} elapsed", stopwatch.Elapsed.ToString("g")));
 
+                var retryDelay = TimeSpan.FromSeconds(30);
+                var uploaded = true;
                 if (arguments.UseSftp)
                 {
-                    // Attempt upload of SFTP.
-                    logger.debug("Start SFTP Upload");
-                    SFTPUpload(arguments, outputPath, logger);
+                    uploaded &= UploadRunner.Run("SFTP", () => SftpUploader.Upload(arguments, outputPath, logger), logger, retryDelay);
                 }
+                if (arguments.S3Bucket != null)
+                {
+                    uploaded &= UploadRunner.Run("S3", () => S3Uploader.Upload(arguments, outputPath, logger), logger, retryDelay);
+                }
+                if ((arguments.UseSftp || arguments.S3Bucket != null) && uploaded && arguments.SFTPCleanUp)
+                {
+                    File.Delete(outputPath);
+                    logger.info("Removed local archive.");
+                }
+                success &= uploaded;
             }
             catch (Exception e)
             {
                 logger.error($"Error occurred while collecting files:\n{e}");
-                logger.TearDown();
                 return 1;
             }
-            return 0;
+            return success ? 0 : 1;
         }
 
         /// <summary>
-        /// Handle the connection to the SFTP server and uploading the resulting
-        /// archive file. In the case the upload fails, this method will attempt
-        /// to re-upload 3 times, with a 30 second pause between to allow time
-        /// for the network to become more stable. If the upload is successful,
-        /// the resulting archive file will be removed from the system - unless
-        /// the user specified <c>--no-sftpcleanup</c> at invocation.
-        /// </summary>
-        /// <param name="arguments">User specified arguments with SFTP and other details</param>
-        /// <param name="outputPath">Path to the archive file to upload</param>
-        /// <param name="logger">Logging object</param>
-        private static void SFTPUpload(Arguments arguments, string outputPath, Logger logger){
-            logger.info("Uploading ZIP to SFTP");
-            bool successfulUpload = false;
-            int max_tries = 3;
-            int num_tries = 0;
-            while (!successfulUpload && (num_tries < max_tries))
-            {
-                bool attemptSuccess = false;
-                try
-                {
-
-                    var sftpStream = Stream.Null;
-                    var client = CreateSftpClient(arguments);
-                    sftpStream = client.Create($@"{arguments.SFTPOutputPath}/{arguments.OutputFileName}");
-
-                    const int bufferSize = 1048576;
-                    byte[] buffer = new byte[1048576];
-                    int readSize = -1;
-                    ulong amountCopied = 0;
-                    ulong pctComplete = 0;
-
-                    using (sftpStream)
-                    using (FileStream sr = File.OpenRead(outputPath))
-                    {
-                        do {
-                            readSize = sr.Read(buffer, 0, bufferSize);
-                            if (readSize > 0) 
-                            {
-                                sftpStream.Write(buffer, 0, readSize);
-                            }
-                            amountCopied += (ulong)readSize;
-                            if (readSize > 0 && (amountCopied % (1048576*50)) == 0)
-                            {
-                                pctComplete = ((ulong)amountCopied*100) / (ulong)sr.Length;
-                                logger.info(String.Format("Read {0}%, {1}", pctComplete, String.Format("{0:n0} MB", (amountCopied/(1048576)))));
-                            }
-                        } while (readSize > 0);
-                        if (readSize > 0 && (amountCopied % (1048576*50)) == 0)
-                        {
-                            pctComplete = ((ulong)amountCopied*100) / (ulong)sr.Length;
-                            logger.info(String.Format("Read {0}%, {1}", pctComplete, String.Format("{0:n0} MB", (amountCopied/(1048576)))));
-                        }
-                    }
-                    attemptSuccess = true;
-
-                    Task.Factory.StartNew(() => {
-                        client.Dispose();
-                    });
-
-                    logger.info("SFTP Upload complete.");
-
-                }
-                catch
-                {
-                    logger.warn(String.Format("Upload failed. Retrying {0} more times", max_tries - num_tries));
-                    logger.warn("Sleeping for 30 seconds");
-                    num_tries++;
-                    System.Threading.Thread.Sleep(30*1000);
-                }
-
-                if (attemptSuccess){
-                    successfulUpload = true;
-                    logger.info("Upload complete.");
-                    if (arguments.SFTPCleanUp){
-                        File.Delete(outputPath);
-                    }
-                    logger.info("Removed local zip file collection.");
-                                        
-                }
-
-            }
-            if (!successfulUpload){
-                logger.warn("Unable to upload to SFTP. Zip file not removed. Please upload through another manner.");
-            }
-            
-        }
-
-        /// <summary>
-        ///     Creates a zip archive containing all files from provided paths.
+        ///     Creates an archive containing all files from provided paths.
         /// </summary>
         /// <param name="arguments">Program arguments.</param>
         /// <param name="archiveStream">The Stream the archive will be written to.</param>
         /// <param name="paths">Map of driveLetter->path for all files to collect.</param>
-        private static void CreateArchive(Arguments arguments, Stream archiveStream, IEnumerable<string> paths, Logger logger)
+        /// <returns>False if a volume could not be read, in which case the archive is incomplete.</returns>
+        private static bool CreateArchive(Arguments arguments, Stream archiveStream, IEnumerable<string> paths, Logger logger)
         {
-            try
+            string ZipLevel = "3";
+            if (!String.IsNullOrEmpty(arguments.ZipLevel))
             {
-                string ZipLevel = "3";
-                if (!String.IsNullOrEmpty(arguments.ZipLevel))
-                {
-                   ZipLevel = arguments.ZipLevel;
-                   logger.debug(String.Format("Set zip compression level to {0}", ZipLevel));
-                }
-                using (var archive = new SharpZipArchive(archiveStream, arguments.ZipPassword, ZipLevel ))
-                {
-                    var system = arguments.ForceNative ? (IFileSystem)new NativeFileSystem() : new RawFileSystem();
-
-                    var filePaths = paths.SelectMany(path => system.GetFilesFromPath(path)).ToList();
-                    foreach (var filePath in filePaths.Where(path => !system.FileExists(path)))
-                    {
-                        logger.warn($"Warning: file or folder '{filePath}' does not exist.");
-                    }
-                    var fileHandles = OpenFiles(system, filePaths, logger);
-
-                    archive.CollectFilesToArchive(fileHandles);
-
-                    // Save the active log message to the archive file prior to completion
-                    // though after the collection of targeted files finishes.
-                    ArchiveCurrentLog(logger, archive, system);
-                }
+                ZipLevel = arguments.ZipLevel;
+                logger.debug(String.Format("Set zip compression level to {0}", ZipLevel));
             }
-            catch(DiskReadException e)
+            using (var archive = OpenArchive(arguments, archiveStream, ZipLevel))
             {
-                logger.error($"Failed to read files, this is usually due to lacking admin privileges.\nError:\n{e}");
+                var system = arguments.ForceNative || Platform.IsUnixLike()
+                    ? (IFileSystem)new NativeFileSystem(logger)
+                    : new RawFileSystem(logger);
+
+                var filePaths = FindFiles(system, paths, logger, out var allVolumesRead);
+                archive.CollectFilesToArchive(OpenFiles(system, filePaths, logger), e => logger.error(e.Message));
+
+                // Save the active log message to the archive file prior to completion
+                // though after the collection of targeted files finishes.
+                ArchiveCurrentLog(logger, archive);
+                return allVolumesRead;
             }
         }
 
-        /// <summary>Caches current log messages within the Zip archive</summary>
+        private static Archive OpenArchive(Arguments arguments, Stream stream, string level)
+        {
+            switch (arguments.Format)
+            {
+                case ArchiveFormat.Tar:
+                    return new TarArchive(stream, null);
+                case ArchiveFormat.TarGz:
+                    return new TarArchive(stream, int.Parse(level));
+                default:
+                    return new SharpZipArchive(stream, arguments.ZipPassword, level, arguments.LegacyZip);
+            }
+        }
+
+        /// <summary>Expands paths to files, skipping what cannot be read.</summary>
+        private static List<string> FindFiles(IFileSystem system, IEnumerable<string> paths, Logger logger, out bool allVolumesRead)
+        {
+            var files = new List<string>();
+            var failures = new HashSet<DiskReadException>();
+            foreach (var path in paths)
+            {
+                try
+                {
+                    files.AddRange(system.GetFilesFromPath(path));
+                }
+                catch (DiskReadException e)
+                {
+                    if (failures.Add(e))
+                    {
+                        logger.error($"{e.Message}. This is usually due to lacking admin privileges, or the drive not being NTFS (try --force-native).\nError:\n{e}");
+                    }
+                }
+                catch (Exception e)
+                {
+                    logger.error($"Unable to collect '{path}': {e.Message}");
+                }
+            }
+            allVolumesRead = failures.Count == 0;
+            return files;
+        }
+
+        /// <summary>Stores current log messages within the Zip archive</summary>
         /// <param name="logger">The logging object</param>
         /// <param name="archive">The destination archive object</param>
-        /// <param name="system">The system object used to prep the log file for export</param>
-        private static void ArchiveCurrentLog(Logger logger, SharpZipArchive archive, IFileSystem system)
+        private static void ArchiveCurrentLog(Logger logger, Archive archive)
         {
             // Only run if logging is enabled
             if (logger.LoggingOptions["output_buffer_enabled"] == "true")
             {
-                string logfileTempPath = String.Format("CyLR_Collection_Log_{0}.log", DateTime.UtcNow.ToString("yyyy-MM-dd_HH-mm-ss"));
-                // Cache log messages to File object
-                using (StreamWriter sw = File.CreateText(logfileTempPath))
-                {
-                    sw.Write(logger.logMessages);
-                }
-
-                // Add cached file to archive
-                List<string> paths = new List<string>{logfileTempPath};
-                var fileHandles = OpenFiles(system, paths, logger);
-                archive.CollectFilesToArchive(fileHandles);
-
-                // Removed cached log file
-                File.Delete(logfileTempPath);                
+                var name = String.Format("cilr_Collection_Log_{0}.log", DateTime.UtcNow.ToString("yyyy-MM-dd_HH-mm-ss"));
+                var content = new MemoryStream(Encoding.UTF8.GetBytes(logger.logMessages));
+                archive.CollectFilesToArchive(new[] { new ArchiveFile(name, content, DateTimeOffset.Now) });
             }
         }
 
@@ -299,45 +315,30 @@ namespace CyLR
         {
             foreach (var file in files)
             {
-                if (system.FileExists(file))
+                Stream stream;
+                try
                 {
-                    Stream stream = null;
-                    try
-                    {
-                        stream = system.OpenFile(file);
-                    }
-                    catch (Exception e)
-                    {
-                        logger.error($"Error: {e.Message}");
-                    }
-                    if (stream != null)
-                    {
-                        yield return new ArchiveFile(file, stream, system.GetLastWriteTime(file));
-                    }
+                    stream = system.OpenFile(file);
                 }
-            }
-        }
+                catch (Exception e)
+                {
+                    logger.error($"Error: {e.Message}");
+                    continue;
+                }
 
-        /// <summary>
-        ///     Create an SFTP client and connect to a server using configuration from the arguments.
-        /// </summary>
-        /// <param name="arguments">The arguments to use to connect to the SFTP server.</param>
-        private static SftpClient CreateSftpClient(Arguments arguments)
-        {
-            int port;
-            var server = arguments.SFTPServer.Split(':');
-            try
-            {
-                port = int.Parse(server[1]);
-            }
-            catch (Exception)
-            {
-                port = 22;
-            }
+                var timestamp = DateTimeOffset.UnixEpoch;
+                try
+                {
+                    timestamp = system.GetLastWriteTime(file);
+                }
+                catch (Exception e)
+                {
+                    logger.warn($"Unable to read the timestamp of '{file}': {e.Message}");
+                }
 
-            var client = new SftpClient(server[0], port, arguments.UserName, arguments.UserPassword);
-            client.Connect();
-            return client;
+                logger.info($"Collecting File: {file}");
+                yield return new ArchiveFile(file, stream, timestamp);
+            }
         }
 
         /// <summary>

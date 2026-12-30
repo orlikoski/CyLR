@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.Versioning;
 using CyLR.src.read;
 using DiscUtils;
 using DiscUtils.Ntfs;
@@ -13,6 +14,20 @@ namespace CyLR.read
     internal class RawFileSystem : IFileSystem
     {
         private readonly Dictionary<char, IRawFileSystem> systems = new Dictionary<char, IRawFileSystem>();
+        private readonly Dictionary<char, DiskReadException> failedDrives = new Dictionary<char, DiskReadException>();
+        private readonly Logger logger;
+        private readonly Func<char, Stream> openVolume;
+
+        [SupportedOSPlatform("windows")]
+        public RawFileSystem(Logger logger) : this(logger, letter => new RawDisk(letter).CreateDiskStream())
+        {
+        }
+
+        internal RawFileSystem(Logger logger, Func<char, Stream> openVolume)
+        {
+            this.logger = logger;
+            this.openVolume = openVolume;
+        }
 
         public IEnumerable<string> GetFilesFromPath(string path)
         {
@@ -34,7 +49,7 @@ namespace CyLR.read
             }
             else
             {
-                Console.WriteLine($"File or folder '{path}' does not exist");
+                logger.warn($"File or folder '{path}' does not exist");
             }
         }
 
@@ -62,25 +77,29 @@ namespace CyLR.read
         private IRawFileSystem GetSystem(string path)
         {
             IRawFileSystem system;
-            var driveLetter = path[0];
+            var driveLetter = char.ToUpperInvariant(path[0]);
 
-            if (!char.IsLetter(driveLetter))
+            if (!char.IsLetter(driveLetter) || path.Length < 3 || path[1] != ':')
             {
                 throw new ArgumentException($"Path '{path}' did not have a drive letter!");
             }
 
             if (systems.TryGetValue(driveLetter, out system)) return system;
+            if (failedDrives.TryGetValue(driveLetter, out var previous)) throw previous;
 
             try
             {
-                var disk = new RawDisk(driveLetter);
-                var rawDiskStream = disk.CreateDiskStream();
-                system = new NtfsFileSystem(rawDiskStream);
+                var ntfs = new NtfsFileSystem(openVolume(driveLetter));
+                ntfs.NtfsOptions.HideHiddenFiles = false;
+                ntfs.NtfsOptions.HideSystemFiles = false;
+                system = ntfs;
                 systems.Add(driveLetter, system);
             }
             catch (Exception e)
             {
-                throw new DiskReadException($"Failed to create a filesystem for drive '{driveLetter}'", e);
+                var failure = new DiskReadException($"Failed to create a filesystem for drive '{driveLetter}'", e);
+                failedDrives.Add(driveLetter, failure);
+                throw failure;
             }
             return system;
         }
@@ -99,10 +118,10 @@ namespace CyLR.read
                     yield return file;
                 }
             }
-            var fileList = directory.GetFiles();
+            var fileList = directory.GetFiles().ToList();
             if (!fileList.Any())
             {
-                Console.WriteLine($"Folder '{path}' exists but contains no files");
+                logger.debug($"Folder '{path}' exists but contains no files");
             }
             foreach (var file in fileList)
             {

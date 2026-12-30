@@ -1,31 +1,36 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <TargetFramework>netcoreapp3.1</TargetFramework>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>cilr</AssemblyName>
     <StartupObject>CyLR.Program</StartupObject>
-    <ApplicationIcon></ApplicationIcon>
-    <PublishTrimmed>true</PublishTrimmed>
-    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
-    <PublishReadyToRun>true</PublishReadyToRun>
-    <PublishSingleFile>true</PublishSingleFile>
-    <PublishReadyToRunShowWarnings>false</PublishReadyToRunShowWarnings>
-    <Win32Resource />
     <Version>3.0.0</Version>
-    <RepositoryUrl>https://github.com/orlikoski/CyLR</RepositoryUrl>
-    <PackageLicenseUrl>https://github.com/orlikoski/CyLR/blob/master/LICENSE</PackageLicenseUrl>
+    <RepositoryUrl>https://github.com/wccomps/cilr</RepositoryUrl>
     <Copyright>2018</Copyright>
-    <PackageIconUrl>Martin-Berube-Character-Knight.ico</PackageIconUrl>
+    <IsPackable>false</IsPackable>
+    <!-- No libicu needed on the target host -->
+    <InvariantGlobalization>true</InvariantGlobalization>
     <TargetLatestRuntimePatch>true</TargetLatestRuntimePatch>
     <CopyOutputSymbolsToPublishDirectory>false</CopyOutputSymbolsToPublishDirectory>
   </PropertyGroup>
 
+  <PropertyGroup Condition="'$(RuntimeIdentifier)' != ''">
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <PublishReadyToRun>true</PublishReadyToRun>
+    <PublishTrimmed>true</PublishTrimmed>
+    <!-- Not all dependencies support full trimming -->
+    <TrimMode>partial</TrimMode>
+  </PropertyGroup>
+
   <ItemGroup>
-    <PackageReference Include="Discutils" Version="0.13.0-alpha" />
-    <PackageReference Include="DotNet.Glob" Version="3.1.0-alpha0009" />
-    <PackageReference Include="RawDiskLib" Version="0.1.4" />
-    <PackageReference Include="SharpZipLib" Version="1.0.0" />
-    <PackageReference Include="SSH.NET" Version="2016.1.0" />
+    <PackageReference Include="AWSSDK.S3" Version="4.1.100.3" />
+    <PackageReference Include="DotNet.Glob" Version="3.1.3" />
+    <PackageReference Include="LTRData.DiscUtils.Ntfs" Version="1.0.93" />
+    <PackageReference Include="RawDiskLib" Version="0.3.0" />
+    <PackageReference Include="SharpZipLib" Version="1.4.2" />
+    <PackageReference Include="SSH.NET" Version="2026.0.1" />
   </ItemGroup>
 
 </Project>

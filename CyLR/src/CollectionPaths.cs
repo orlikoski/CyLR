@@ -2,7 +2,7 @@ using System;
 using System.IO;
 using System.Collections.Generic;
 using System.Linq;
-using System.Diagnostics;
+using System.Runtime.Versioning;
 using Microsoft.Win32;
 using DotNet.Globbing;
 using System.Text.RegularExpressions;
@@ -27,11 +27,14 @@ namespace CyLR
         /// <param name="additionalPaths">Additional collection targets from the command line.</param>
         /// <param name="Usnjrnl">Whether or not to collect the $J.</param>
         /// <param name="logger">A logging object.</param>
+        /// <param name="bundled">Config to use if none is given in the arguments, or null.</param>
+        /// <param name="roots">Folders to scan, or null for the whole system.</param>
         /// <returns>
         /// List of distinct files to attempt collection of from a system. 
         /// This list is filtered by the default and custom patterns.
         /// </returns>
-        public static List<string> GetPaths(Arguments arguments, List<string> additionalPaths, bool Usnjrnl, Logger logger)
+        public static List<string> GetPaths(Arguments arguments, List<string> additionalPaths, bool Usnjrnl, Logger logger,
+            BundledConfig bundled = null, IEnumerable<string> roots = null)
         {
             // Init with additional paths provided as a parameter
             // Only supports static paths.
@@ -44,13 +47,16 @@ namespace CyLR
 
             // Enable case insensitivity
             GlobOptions.Default.Evaluation.CaseInsensitive = true; 
-            bool staticCaseInsensitive = true;
 
             // Init base paths to scan for files and folders
             var basePaths = new List<string>();
 
             // Get listing of drives to scan based on platform
-            if (Platform.IsUnixLike())
+            if (roots != null)
+            {
+                basePaths.AddRange(roots);
+            }
+            else if (Platform.IsUnixLike())
             {
                 basePaths.Add("/");  // Scan the entire root.
             } 
@@ -67,12 +73,13 @@ namespace CyLR
 
 
             // Load information from the CollectionFilePath if present and availble
-            if (arguments.CollectionFilePath != ".")
+            var customFileGiven = arguments.CollectionFilePath != ".";
+            if (customFileGiven || bundled != null)
             {
-                if (File.Exists(arguments.CollectionFilePath))
+                if (!customFileGiven || File.Exists(arguments.CollectionFilePath))
                 {
-                    logger.debug("Extracting patterns from custom path file");
-                    using (StreamReader sr = new StreamReader(arguments.CollectionFilePath)){
+                    logger.info(customFileGiven ? $"Using collection paths from {arguments.CollectionFilePath}" : "Using the collection paths bundled with this executable");
+                    using (TextReader sr = customFileGiven ? new StreamReader(arguments.CollectionFilePath) : new StringReader(bundled.Config)){
                         string line;
                         while ((line = sr.ReadLine()) != null)
                         {
@@ -126,9 +133,7 @@ namespace CyLR
                 else
                 {
                     logger.error(String.Format("Error: Could not find file: {0}",  arguments.CollectionFilePath));
-                    logger.error("Exiting");
-                    logger.TearDown();
-                    throw new ArgumentException();
+                    throw new FileNotFoundException("Custom collection path file not found.", arguments.CollectionFilePath);
                 }
             }
 
@@ -143,7 +148,7 @@ namespace CyLR
                 && Directory.Exists("/Applications")
                 && Directory.Exists("/Users"));
 
-            if (arguments.CollectionFilePath == "." || arguments.CollectDefaults)
+            if (customFileGiven ? arguments.CollectDefaults : bundled == null || bundled.CollectDefaults)
             {
                 logger.debug("Enumerating patterns for default artifact collection");
                 //This section will attempt to collect files or folder locations under each users profile by pulling their ProfilePath from the registry and adding it in front.
@@ -166,6 +171,11 @@ namespace CyLR
                     globPaths.Add(Glob.Parse(systemDrive + @"\$Recycle.Bin\**\$I*"));
                     globPaths.Add(Glob.Parse(systemDrive + @"\$Recycle.Bin\$I*"));
                     
+                    if (arguments.Installer)
+                    {
+                        globPaths.Add(Glob.Parse(systemRoot + @"\Installer\**"));
+                    }
+
                     staticPaths.Add(@"%SYSTEMROOT%\SchedLgU.Txt");
                     staticPaths.Add(@"%SYSTEMROOT%\inf\setupapi.dev.log");
                     staticPaths.Add(@"%SYSTEMROOT%\System32\drivers\etc\hosts");
@@ -206,6 +216,8 @@ namespace CyLR
                         globPaths.Add(Glob.Parse($@"{user.ProfilePath}\AppData\Roaming\Mozilla\Firefox\Profiles\**"));
                         globPaths.Add(Glob.Parse($@"{user.ProfilePath}\AppData\Local\ConnectedDevicesPlatform\**"));
                         globPaths.Add(Glob.Parse($@"{user.ProfilePath}\AppData\Local\Microsoft\Windows\Explorer\**"));
+                        // RDP bitmap cache
+                        globPaths.Add(Glob.Parse($@"{user.ProfilePath}\AppData\Local\Microsoft\Terminal Server Client\Cache\**"));
 
                         staticPaths.Add($@"{user.ProfilePath}\NTUSER.DAT");
                         staticPaths.Add($@"{user.ProfilePath}\NTUSER.DAT.LOG1");
@@ -256,7 +268,7 @@ namespace CyLR
                         Glob.Parse("**/downloads.sqlite*"),
                         Glob.Parse("**/*.plist"),
                         Glob.Parse("/Users/*/.*history"),
-                        Glob.Parse("/root/.*history"),
+                        Glob.Parse("/private/var/root/.*history"),
                         Glob.Parse("/System/Library/StartupItems/**"),
                         Glob.Parse("/System/Library/LaunchAgents/**"),
                         Glob.Parse("/System/Library/LaunchDaemons/**"),
@@ -267,7 +279,8 @@ namespace CyLR
                         Glob.Parse("/private/var/log/**"),
                         Glob.Parse("/private/etc/rc.d/**"),
                         Glob.Parse("/etc/rc.d/**"),
-                        Glob.Parse("/.fseventsd/**")
+                        Glob.Parse("/.fseventsd/**"),
+                        Glob.Parse("/System/Volumes/Data/.fseventsd/**")
                     };
                     globPaths.AddRange(defaultGlobs);
                     
@@ -316,8 +329,8 @@ namespace CyLR
                         "/etc/apt/trustdb.gpg",
                         "/etc/resolv.conf",
                         "/etc/fstab",
-                        "/etc/issues",
-                        "/etc/issues.net",
+                        "/etc/issue",
+                        "/etc/issue.net",
                         "/etc/insserv.conf",
                         "/etc/localtime",
                         "/etc/timezone",
@@ -329,7 +342,6 @@ namespace CyLR
                         "/etc/ntp.conf",
                         "/etc/yum.conf",
                         "/etc/chrony.conf",
-                        "/etc/chrony",
                         "/etc/sudoers",
                         "/etc/logrotate.conf",
                         "/etc/environment",
@@ -337,7 +349,7 @@ namespace CyLR
                         "/etc/host.conf",
                         "/etc/fstab",
                         "/etc/machine-id",
-                        "/etc/screen-rc",
+                        "/etc/screenrc",
                     };
                     staticPaths.AddRange(defaultPaths);
 
@@ -349,7 +361,7 @@ namespace CyLR
                         Glob.Parse("/home/*/.*history"),
                         Glob.Parse("/home/*/.ssh/known_hosts"),
                         Glob.Parse("/home/*/.ssh/config"),
-                        Glob.Parse("/home/*/.ssh/autorized_keys"),
+                        Glob.Parse("/home/*/.ssh/authorized_keys"),
                         Glob.Parse("/home/*/.viminfo"),
                         Glob.Parse("/home/*/.profile"),
                         Glob.Parse("/home/*/.*rc"),
@@ -394,13 +406,14 @@ namespace CyLR
                         Glob.Parse("/etc/cron.weekly/**"),
                         Glob.Parse("/etc/cron.monthly/**"),
                         Glob.Parse("/etc/modprobe.d/**"),
-                        Glob.Parse("/etc/modprobe-load.d/**"),
+                        Glob.Parse("/etc/modules-load.d/**"),
                         Glob.Parse("/etc/*-release"),
                         Glob.Parse("/etc/pam.d/**"),
                         Glob.Parse("/etc/rsyslog.d/**"),
                         Glob.Parse("/etc/yum.repos.d/**"),
                         Glob.Parse("/etc/init.d/**"),
-                        Glob.Parse("/etc/systemd.d/**"),
+                        Glob.Parse("/etc/systemd/**"),
+                        Glob.Parse("/etc/chrony/**"),
                         Glob.Parse("/etc/default/**"),
 
                     };
@@ -410,38 +423,28 @@ namespace CyLR
                 else 
                 {
                     logger.error("Unsupported platform");
-                    logger.TearDown();
-                    throw new Exception();
+                    throw new PlatformNotSupportedException();
                 }
             }
 
-            // Perform case operations
-            if (staticCaseInsensitive)
-            {
-                staticPaths = staticPaths.Select(x => x.ToLower()).ToList();
-            }
-
+            var staticPathSet = new HashSet<string>(staticPaths, StringComparer.OrdinalIgnoreCase);
 
             // Get file system listing to populate collection paths
             logger.debug("Enumerating file systems and matching patterns");
             var num_paths_scanned = 0;
+            var unreadable = 0;
+            var skipped = roots == null ? GetFirmlinkTargets() : new HashSet<string>();
             foreach (var basePath in basePaths)
             {
                 logger.debug(String.Format("Enumerating volume: {0}", basePath));
-                foreach (var entry in WalkTree(basePath, logger))
+                foreach (var entry in WalkTree(basePath, skipped, () => unreadable++, logger))
                 {
                     num_paths_scanned++;
                     // Convert to string for ease of comparison
                     var entryStr = entry.ToString();
-                    string staticEntry = entryStr;
-
-                    if (staticCaseInsensitive)
-                    {
-                        staticEntry = entryStr.ToLower();
-                    } 
 
                     // If found in the staticPaths list, add to the collection
-                    if (staticPaths.Contains(staticEntry)){
+                    if (staticPathSet.Contains(entryStr)){
                         collectionPaths.Add(entryStr);
                         continue;
                     }
@@ -501,6 +504,15 @@ namespace CyLR
             // Remove empty strings from custom paths
             if (collectionPaths.Any()){
                 collectionPaths.RemoveAll(x => string.IsNullOrEmpty(x));
+                collectionPaths = collectionPaths.Distinct(Platform.PathComparer).ToList();
+            }
+            if (unreadable > 0)
+            {
+                logger.warn($"{unreadable} folders could not be read, the collection may be incomplete.");
+                if (OperatingSystem.IsMacOS())
+                {
+                    logger.warn("Folders reported as 'Operation not permitted' are blocked by macOS even for root. Give Full Disk Access to cilr and to the application or management agent starting it. System Integrity Protection keeps some folders unreadable regardless.");
+                }
             }
             logger.info(String.Format("Scanned {0} paths", num_paths_scanned));
             logger.info(String.Format("Found {0} paths to collect", collectionPaths.Count));
@@ -513,12 +525,14 @@ namespace CyLR
         /// Method used to enumerate files recursively from a location on a drive.
         /// </summary>
         /// <param name="basePath">A string value containing the root to walk recursively.</param>
+        /// <param name="skipped">Folders to leave out.</param>
+        /// <param name="onUnreadable">Called for each folder that could not be read.</param>
         /// <param name="logger">A logging object.</param>
         /// <returns>
         /// Yields an <c>IEnumerable</c> containing <c>FileInfo</c> records for each
         /// file found within the path.
         /// </returns>
-        private static IEnumerable<FileInfo> WalkTree(string basePath, Logger logger)
+        private static IEnumerable<FileInfo> WalkTree(string basePath, ISet<string> skipped, Action onUnreadable, Logger logger)
         {
             var dirStack = new Stack<DirectoryInfo>();
             dirStack.Push(new DirectoryInfo(basePath));
@@ -526,47 +540,51 @@ namespace CyLR
             while (dirStack.Count > 0)
             {
                 var dir = dirStack.Pop();
-
-                // Get sub directories to add to stack
-                // handle access issues
+                var files = new List<FileInfo>();
                 try
                 {
-                    foreach (var subDir in dir.GetDirectories().Where(d => !d.Attributes.HasFlag(FileAttributes.ReparsePoint)))
+                    foreach (var entry in dir.EnumerateFileSystemInfos())
                     {
-                        dirStack.Push(subDir);
+                        if (entry is FileInfo file)
+                        {
+                            files.Add(file);
+                        }
+                        else if (!entry.Attributes.HasFlag(FileAttributes.ReparsePoint) && !skipped.Contains(entry.FullName))
+                        {
+                            dirStack.Push((DirectoryInfo)entry);
+                        }
                     }
                 }
-                catch (System.Exception)
+                catch (Exception e)
                 {
-                    logger.warn(String.Format("Unable to enumerate all files and sub directories in {0}", dir.ToString()));
+                    logger.warn($"Unable to read folder {dir}: {(e.InnerException ?? e).Message}");
+                    onUnreadable();
                 }
 
-                // Get files within current directory
-                // Handle file access exceptions.
-                List<FileInfo> allFiles = new List<FileInfo>();
-                try
-                {
-                    foreach (var fileEntry in dir.GetFiles())
-                    {   
-                        allFiles.Add(fileEntry);
-                    }   
-                }
-                catch (System.IO.IOException){
-                    logger.warn(String.Format("Cannot read one or more files in {0}", dir.ToString()));
-                }
-                catch (System.UnauthorizedAccessException){
-                    logger.warn(String.Format("Access is denied to one or more files in {0}", dir.ToString()));
-                }
-                catch (System.Exception)
-                {
-                    logger.warn(String.Format("Unable to enumerate one or more files in {0}", dir.ToString()));
-                }
-
-                foreach (var f in allFiles)
+                foreach (var f in files)
                 {
                     yield return f;
                 }
-            }   
+            }
+        }
+
+        /// <summary>macOS folders that also appear under /, skipped to avoid duplicates.</summary>
+        private static HashSet<string> GetFirmlinkTargets()
+        {
+            const string firmlinks = "/usr/share/firmlinks";
+            if (!OperatingSystem.IsMacOS() || !File.Exists(firmlinks))
+            {
+                return new HashSet<string>();
+            }
+            return ParseFirmlinks(File.ReadLines(firmlinks));
+        }
+
+        internal static HashSet<string> ParseFirmlinks(IEnumerable<string> lines)
+        {
+            return lines.Select(line => line.Split('\t'))
+                .Where(parts => parts.Length == 2 && parts[1].Length > 0)
+                .Select(parts => "/System/Volumes/Data/" + parts[1])
+                .ToHashSet();
         }
 
         /// <summary>
@@ -576,6 +594,7 @@ namespace CyLR
         /// Yields an <c>IEnumerable</c> containing <c>UserProfile</c> records for each
         /// account identified on the system.
         /// </returns>
+        [SupportedOSPlatform("windows")]
         public static IEnumerable<UserProfile> FindUsers()
         {
             var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList");
@@ -589,10 +608,10 @@ namespace CyLR
                     {
                         UserKey = name,
                         Path = $@"{path}\ProfileImagePath",
-                        ProfilePath = (string)Registry.GetValue(path, "ProfileImagePath", 0),
-                        FullProfile = (int)Registry.GetValue(path, "FullProfile", 0)
+                        ProfilePath = Registry.GetValue(path, "ProfileImagePath", null) as string,
+                        FullProfile = Registry.GetValue(path, "FullProfile", 0) as int? ?? 0
                     };
-                    if (result.FullProfile != -1) yield return result;
+                    if (result.FullProfile != -1 && !string.IsNullOrEmpty(result.ProfilePath)) yield return result;
                 }
             }
         }

@@ -1,19 +1,6 @@
 #!/usr/bin/env bash
-BUILD_DIR="." && [[ "$TRAVIS_BUILD_DIR" != "" ]] && BUILD_DIR=$TRAVIS_BUILD_DIR
-
-unameOut="$(uname -s)"
-
-case "${unameOut}" in
-	Linux*)	
-		BUILD_ARCH="linux-x64"
-		;;
-	Darwin*) 
-		BUILD_ARCH="osx-x64"
-		;;
-esac
-
-if [ "$USE_CORERT" = true ] ; then
-	dotnet publish -c release -r $BUILD_ARCH
-else
-	dotnet publish -f netcoreapp3.1 -c release -r $BUILD_ARCH
-fi
+# Builds for this machine, or for BUILD_ARCH if set. See docker-build.sh for all platforms.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source scripts/arch.sh
+dotnet publish CyLR -c Release -r "$BUILD_ARCH"

@@ -1,18 +1,31 @@
 using System;
 using System.IO;
-using System.Diagnostics;
-using System.Linq;
 using System.Collections.Generic;
 using CyLR;
 using Xunit;
 
 namespace CyLRTests
 {
-    public class TestLogger
+    public sealed class TestLogger : IDisposable
     {
+        private const string Timestamp = "2024-05-06T07:08:09";
+        private readonly TempFolder folder = new TempFolder();
+
+        public void Dispose()
+        {
+            folder.Dispose();
+        }
+
+        private Logger CreateLogger()
+        {
+            var logger = new Logger { clock = () => new DateTime(2024, 5, 6, 7, 8, 9, DateTimeKind.Utc) };
+            logger.LoggingOptions["output_file_path"] = folder.Combine("test.log");
+            return logger;
+        }
+
         [Fact]
         public void TestLoggerLevelConfigs(){
-            var logger = new CyLR.Logger();
+            var logger = CreateLogger();
 
             // Defaults
             logger.Setup();
@@ -69,13 +82,13 @@ namespace CyLRTests
 
         [Fact]
         public void TestLoggerFormats(){
-            var logger = new CyLR.Logger();
+            var logger = CreateLogger();
 
             logger.Setup();
 
             logger.logger(CyLR.Logger.Level.warn, "This is a warning!");
-            var expected = "[warn] This is a warning!\n";
-            var actual = logger.logMessages.Split(" ", 2)[1];
+            var expected = Timestamp + " [warn] This is a warning!\n";
+            var actual = logger.logMessages;
 
             Assert.Equal(expected, actual);
             
@@ -84,54 +97,58 @@ namespace CyLRTests
 
         [Fact]
         public void TestLoggerLevelMessages(){
-            var logger = new CyLR.Logger();
+            var logger = CreateLogger();
             string expected;
             string actual;
 
             logger.Setup();
 
             logger.trace("This is a trace!");
-            expected = "[trace] This is a trace!\n";
-            actual = logger.logMessages.Split(" ", 2)[1];
+            expected = Timestamp + " [trace] This is a trace!\n";
+            actual = logger.logMessages;
             Assert.Equal(expected, actual);
             logger.logMessages = "";
 
             logger.debug("This is a debug!");
-            expected = "[debug] This is a debug!\n";
-            actual = logger.logMessages.Split(" ", 2)[1];
+            expected = Timestamp + " [debug] This is a debug!\n";
+            actual = logger.logMessages;
             Assert.Equal(expected, actual);
             logger.logMessages = "";
 
             logger.info("This is a info!");
-            expected = "[info] This is a info!\n";
-            actual = logger.logMessages.Split(" ", 2)[1];
+            expected = Timestamp + " [info] This is a info!\n";
+            actual = logger.logMessages;
             Assert.Equal(expected, actual);
             logger.logMessages = "";
 
             logger.warn("This is a warning!");
-            expected = "[warn] This is a warning!\n";
-            actual = logger.logMessages.Split(" ", 2)[1];
+            expected = Timestamp + " [warn] This is a warning!\n";
+            actual = logger.logMessages;
             Assert.Equal(expected, actual);
             logger.logMessages = "";
 
             logger.error("This is a error!");
-            expected = "[error] This is a error!\n";
-            actual = logger.logMessages.Split(" ", 2)[1];
+            expected = Timestamp + " [error] This is a error!\n";
+            actual = logger.logMessages;
             Assert.Equal(expected, actual);
             logger.logMessages = "";
 
             logger.critical("This is a critical!");
-            expected = "[critical] This is a critical!\n";
-            actual = logger.logMessages.Split(" ", 2)[1];
+            expected = Timestamp + " [critical] This is a critical!\n";
+            actual = logger.logMessages;
             Assert.Equal(expected, actual);
             logger.logMessages = "";
 
             logger.none("This is a none!");
-            expected = "[none] This is a none!\n";
-            actual = logger.logMessages.Split(" ", 2)[1];
+            expected = Timestamp + " [none] This is a none!\n";
+            actual = logger.logMessages;
             Assert.Equal(expected, actual);
 
             logger.TearDown();
+
+            var lines = File.ReadAllLines(folder.Combine("test.log"));
+            Assert.Equal(7, lines.Length);
+            Assert.Equal(Timestamp + " [trace] This is a trace!", lines[0]);
         }
     }
 }

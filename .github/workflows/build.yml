@@ -1,0 +1,89 @@
+name: build
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: scripts/docker-build.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: binaries
+          path: artifacts/
+          if-no-files-found: error
+
+  smoke:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { rid: linux-x64, os: ubuntu-latest }
+          - { rid: linux-arm64, os: ubuntu-24.04-arm }
+          - { rid: osx-arm64, os: macos-latest }
+          - { rid: osx-x64, os: macos-15-intel }
+          - { rid: win-x64, os: windows-latest }
+          - { rid: win-x86, os: windows-latest }
+          - { rid: win-arm64, os: windows-11-arm }
+    name: smoke (${{ matrix.rid }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: binaries
+      - name: Collect with native reads
+        if: runner.os != 'Windows'
+        run: |
+          unzip "cilr_${{ matrix.rid }}.zip"
+          printf 'force\t/etc/hosts\n' > paths.txt
+          ./cilr -c paths.txt -of out.tar.gz < /dev/null
+          tar xzOf out.tar.gz etc/hosts | cmp - /etc/hosts
+      - name: Collect with raw NTFS reads
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Expand-Archive "cilr_${{ matrix.rid }}.zip" .
+          "force`tC:\`$MFT", "force`tC:\Windows\System32\config\SAM" | Set-Content paths.txt
+          $null | ./cilr.exe -c paths.txt -of out.tar
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          tar -xf out.tar
+          function Magic($path) {
+            $file = [IO.File]::OpenRead((Resolve-Path -LiteralPath $path))
+            $bytes = [byte[]]::new(4)
+            $file.ReadExactly($bytes)
+            $file.Dispose()
+            [Text.Encoding]::ASCII.GetString($bytes)
+          }
+          if ((Magic 'C/$MFT') -ne 'FILE') { throw 'Bad $MFT' }
+          if ((Magic 'C/Windows/System32/config/SAM') -ne 'regf') { throw 'Bad SAM' }
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: smoke
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: binaries
+          path: artifacts
+      - run: gh release create "$GITHUB_REF_NAME" artifacts/* --repo "$GITHUB_REPOSITORY" --draft --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

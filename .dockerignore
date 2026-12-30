@@ -1,0 +1,9 @@
+.git
+**/bin
+**/obj
+artifacts
+archive
+deployments
+**/*.log
+.claude
+.github

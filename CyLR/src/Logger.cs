@@ -1,7 +1,7 @@
 using System;
 using System.IO;
 using System.Collections.Generic;
-using static System.FormattableString;
+using System.Text;
 
 namespace CyLR
 {
@@ -30,7 +30,12 @@ namespace CyLR
         }
 
         /// <summary>String buffer holding log messages.</summary>
-        public string logMessages = "";
+        public string logMessages
+        {
+            get { return logBuffer.ToString(); }
+            set { logBuffer.Clear().Append(value); }
+        }
+        private readonly StringBuilder logBuffer = new StringBuilder();
         /// <summary>Format to write log messages.
         /// Does not support custom format specification at this time.
         /// Format is <c>$DATE [$LEVEL] $MESSAGE</c>
@@ -65,6 +70,9 @@ namespace CyLR
             {"format_include_message", "true"},
         };
 
+        /// <summary>Replaceable by tests.</summary>
+        internal Func<DateTime> clock = () => DateTime.UtcNow;
+
         /// <summary>Performs set up operations related to the logger</summary>
         /// <remarks>Relies on <c>LoggingOptions</c></remarks>
         public void Setup()
@@ -74,7 +82,7 @@ namespace CyLR
                 // Open log file
                 if (LoggingOptions["output_file_path"] == "")
                 {
-                    logfile = new StreamWriter("CyLR.log", true);
+                    logfile = new StreamWriter("cilr.log", true);
                 }
                 else
                 {
@@ -141,7 +149,8 @@ namespace CyLR
         /// <summary>Performs tear down operations related to the logger</summary>
         public void TearDown()
         {
-            logfile.Close();
+            logfile?.Close();
+            logfile = null;
         }
 
         /// <summary>Log message writer</summary>
@@ -150,13 +159,13 @@ namespace CyLR
         /// <param name="message">The message content to log</param>
         public void logger(Level level, string message)
         {
-            var now = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss");
+            var now = clock().ToString("yyyy-MM-ddTHH:mm:ss");
             var entry = String.Format(msgFormat, now, level.ToString(), message);
 
             // Logs the message and level based on the configuration
             //
             // Logs to file, if enabled
-            if (LoggingOptions["output_file_enabled"] == "true")
+            if (LoggingOptions["output_file_enabled"] == "true" && logfile != null)
             {
                 if (fileLevel <= level)
                 {
@@ -177,7 +186,7 @@ namespace CyLR
             // Append to cumulative log list.
             if (LoggingOptions["output_buffer_enabled"] == "true")
             {
-                logMessages += entry + "\n";
+                logBuffer.Append(entry).Append('\n');
             }
         }
 
