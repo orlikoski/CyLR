@@ -139,6 +139,16 @@ glob	/home/*/.bash_history
 glob	C:\Users\*\Appdata\Roaming\Microsoft\Windows\Recent\*.lnk
 glob	/root/.*_history
 
+# Alternatives
+#
+# Braces match any one of several comma separated alternatives, which can be
+# empty or nested. Braces without a comma, such as those in a GUID, are matched
+# as they are. To match a literal brace in a name with a comma, use `[{]`.
+#
+# Examples:
+glob	/home/*/.{bash,zsh}_history
+glob	C:\Users\*\AppData\Local\{Google\Chrome,Microsoft\Edge}\User Data\*\History{,-journal}
+
 # Other patterns
 # 
 # Globbing supports more patterns specified here: 
@@ -175,3 +185,17 @@ glob	C:\**\r*.exe
 regex	^C:\ProgramData\[A-Za-z]{8}\[A-Za-z]{5}.exe$
 regex	[0-9]+.exe
 
+
+####################
+# Additional paths #
+####################
+#
+# These are not collected by default, because they can be large or include many
+# legitimate files. Remove the leading `#` to collect them, and use `-d` to keep
+# the defaults. Files over `--max-size` are skipped.
+#
+# Outlook mailboxes
+#glob	C:\Users\*\{AppData\Local\Microsoft\Outlook,Documents\Outlook Files}\*.{ost,pst}
+#
+# Programs and scripts in folders used for staging, such as by copying from WSL
+#glob	C:\{Users\Public,Users\Default,Windows\Temp,ProgramData}\**\*.{exe,dll,ps1,bat,cmd,vbs,vbe,js,jse,wsf,hta,scr}
